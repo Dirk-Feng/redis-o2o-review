@@ -7,7 +7,7 @@ spring:
   redis:
     host: 127.0.0.1
     port: 6379
-    # 本地 Redis 未配置密码时留空；如启用密码，请填写 YOUR_REDIS_PASSWORD
+    # 本地 Redis 未配置密码时留空
     password:
     lettuce:
       pool:
