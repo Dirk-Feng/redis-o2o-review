@@ -4,6 +4,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSON;
 import cn.hutool.json.JSONUtil;
 import com.hmdp.dto.Result;
+import com.hmdp.entity.RedisData;
 import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
 import com.hmdp.service.IShopService;
@@ -14,6 +15,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
+import java.time.LocalDateTime;
 import java.util.concurrent.TimeUnit;
 
 import static com.hmdp.utils.RedisConstants.*;
@@ -105,9 +107,6 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
             // 此时A又删掉mutex B的锁就会被删掉了
             // 所以需要对mutex做一个唯一标识
         }
-
-
-
         return shop;
     }
 
@@ -151,6 +150,18 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     private void unLock(String key)
     {
         stringRedisTemplate.delete(key);
+    }
+
+    private void saveShop2Redis(Long id, Long expireSeconds) {
+        // 查询店铺数据
+        Shop shop = getById(id);
+        // 封装逻辑过期时间
+        RedisData redisData = new RedisData();
+        redisData.setData(shop);
+        redisData.setExpireTime(LocalDateTime.now().plusSeconds(expireSeconds));
+        // 写入redis
+        stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id,
+                JSONUtil.toJsonStr(redisData));
     }
 
     @Override
