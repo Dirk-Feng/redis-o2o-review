@@ -2,6 +2,7 @@ package com.hmdp.service.impl;
 
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSON;
+import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.RedisData;
@@ -16,6 +17,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static com.hmdp.utils.RedisConstants.*;
@@ -41,13 +44,16 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         // Shop shop =queryWithPassThrough(id);
 
         // 互斥锁防止缓存击穿
-        Shop shop;
-        try {
-            shop = queryWithMutex(id);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return Result.fail("Shop query interrupted");
-        }
+//        Shop shop;
+//        try {
+//            shop = queryWithMutex(id);
+//        } catch (InterruptedException e) {
+//            Thread.currentThread().interrupt();
+//            return Result.fail("Shop query interrupted");
+//        }
+
+        // 逻辑过期来解决缓存击穿
+        Shop shop = queryWithLogicalExpire(id);
         if (shop == null) {
             return Result.fail("shop not exist");
         }
@@ -83,7 +89,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
 
         try {
             // 模拟数据库查询耗时 TODO 测试后删除
-            Thread.sleep(200);
+            // Thread.sleep(200);
             // 成功根据id查数据库
             shop = getById(id);
             if (shop == null) {
@@ -109,6 +115,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         }
         return shop;
     }
+
 
     public Shop queryWithPassThrough(Long id) {
         // 查缓存
@@ -137,6 +144,56 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
 
         return shop;
     }
+    private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
+
+    public Shop queryWithLogicalExpire(Long id) {
+        // 查缓存
+        String key = CACHE_SHOP_KEY + id;
+        String shopJson = stringRedisTemplate.opsForValue().get(key);
+        // 是否存在
+        if (StrUtil.isEmpty(shopJson)) {
+            // 没命中
+            return null;
+        }
+        // 命中
+        // 反序列化为对象
+        // 判断是否过期
+        // 没过期 返回商户信息
+        // 过期 尝试互斥锁
+        //          是否拿到锁
+        //          没有->返回商铺信息 (最大的不同)
+        //          拿到锁->独立线程去访问数据库
+        RedisData redisData = JSONUtil.toBean(shopJson, RedisData.class);
+        // 因为data不一定保存的一定是shop 但是写到这里面就肯定知道是data是shop啊 为什么还要多次一举
+        Shop shop = JSONUtil.toBean((JSONObject) redisData.getData(), Shop.class);
+        LocalDateTime expireTime = redisData.getExpireTime();
+
+        if (expireTime.isAfter(LocalDateTime.now())) {
+            // 没过期
+            return shop;
+        }
+
+        // 过期了
+        String lockKey = LOCK_SHOP_KEY + id;
+        boolean isLock = tryLock(lockKey);
+
+        if (isLock) {
+            // 新开一个线程
+            CACHE_REBUILD_EXECUTOR.submit(() -> {
+                try {
+                    // 模拟缓存重建耗时，测试后删除
+                    Thread.sleep(200);
+                    this.saveShop2Redis(id, 20L);
+                } catch (Exception e) {
+                    log.error("重建商铺缓存失败，id={}", id, e);
+                } finally {
+                    unLock(lockKey);
+                }
+            });
+        }
+
+        return shop;
+    }
 
 
     // 获取锁
@@ -152,7 +209,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         stringRedisTemplate.delete(key);
     }
 
-    private void saveShop2Redis(Long id, Long expireSeconds) {
+    public void saveShop2Redis(Long id, Long expireSeconds) {
         // 查询店铺数据
         Shop shop = getById(id);
         // 封装逻辑过期时间
