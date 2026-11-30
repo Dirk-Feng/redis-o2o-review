@@ -1,0 +1,1 @@
+Spring 的 @Transactional 默认管理的是由事务管理器管理的资源，例如 MySQL 数据库事务。将 Redis 操作写在同一个 @Transactional 方法中，并不意味着 Redis 操作自动参与 MySQL 事务，更不意味着两者具备原子性。
