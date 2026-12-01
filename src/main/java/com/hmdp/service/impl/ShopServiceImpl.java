@@ -164,7 +164,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         //          没有->返回商铺信息 (最大的不同)
         //          拿到锁->独立线程去访问数据库
         RedisData redisData = JSONUtil.toBean(shopJson, RedisData.class);
-        // 因为data不一定保存的一定是shop 但是写到这里面就肯定知道是data是shop啊 为什么还要多次一举
+        // 因为data不一定保存的一定是shop 但是写到这里面就肯定知道是data是shop 后续封装得先写成JSONObject
         Shop shop = JSONUtil.toBean((JSONObject) redisData.getData(), Shop.class);
         LocalDateTime expireTime = redisData.getExpireTime();
 
@@ -181,9 +181,11 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
             // 新开一个线程
             CACHE_REBUILD_EXECUTOR.submit(() -> {
                 try {
-                    // 模拟缓存重建耗时，测试后删除
+                    // TODO 模拟缓存重建耗时，测试后删除
+                    log.info("开始重建商铺缓存，id={}", id);
                     Thread.sleep(200);
                     this.saveShop2Redis(id, 20L);
+                    log.info("商铺缓存重建完成，id={}", id);
                 } catch (Exception e) {
                     log.error("重建商铺缓存失败，id={}", id, e);
                 } finally {
