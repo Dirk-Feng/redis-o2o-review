@@ -10,6 +10,7 @@ import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
 import com.hmdp.service.IShopService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.utils.CacheClient;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -38,29 +39,31 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
+    @Resource
+    private CacheClient cacheClient;
+
     @Override
     public Result queryById(Long id) {
         // 防止缓存穿透
         // Shop shop =queryWithPassThrough(id);
+        // Shop shop = cacheClient.queryWithPassThrough(CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
 
         // 互斥锁防止缓存击穿
-//        Shop shop;
-//        try {
-//            shop = queryWithMutex(id);
-//        } catch (InterruptedException e) {
-//            Thread.currentThread().interrupt();
-//            return Result.fail("Shop query interrupted");
-//        }
+        // Shop shop = queryWithMutex(id);
 
         // 逻辑过期来解决缓存击穿
-        Shop shop = queryWithLogicalExpire(id);
+        // Shop shop = queryWithLogicalExpire(id);
+        Shop shop = cacheClient.queryWithLogicalExpire(
+            CACHE_SHOP_KEY, id, Shop.class, this::getById, 20L, TimeUnit.SECONDS
+        );
         if (shop == null) {
             return Result.fail("shop not exist");
         }
         return Result.ok(shop);
     }
 
-    public Shop queryWithMutex(Long id) throws InterruptedException {
+     /*
+     public Shop queryWithMutex(Long id) throws InterruptedException {
         // 查缓存
         String key = CACHE_SHOP_KEY + id;
         String shopJson = stringRedisTemplate.opsForValue().get(key);
@@ -116,7 +119,6 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         return shop;
     }
 
-
     public Shop queryWithPassThrough(Long id) {
         // 查缓存
         String key = CACHE_SHOP_KEY + id;
@@ -144,8 +146,8 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
 
         return shop;
     }
-    private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
 
+    private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
     public Shop queryWithLogicalExpire(Long id) {
         // 查缓存
         String key = CACHE_SHOP_KEY + id;
@@ -196,8 +198,6 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
 
         return shop;
     }
-
-
     // 获取锁
     private boolean tryLock(String key)
     {
@@ -210,6 +210,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     {
         stringRedisTemplate.delete(key);
     }
+    */
 
     public void saveShop2Redis(Long id, Long expireSeconds) {
         // 查询店铺数据

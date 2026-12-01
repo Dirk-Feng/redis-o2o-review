@@ -13,7 +13,7 @@ class HmDianPingApplicationTests {
     @Resource
     private ShopServiceImpl shopService;
 
-    // 手动执行：mvn -Dtest=HmDianPingApplicationTests -Dshop.preheat=true test
+    // 手动执行：mvn "-Dtest=HmDianPingApplicationTests" "-Dshop.preheat=true" test
     @Test
     @EnabledIfSystemProperty(named = "shop.preheat", matches = "true")
     void preheatShop() {
