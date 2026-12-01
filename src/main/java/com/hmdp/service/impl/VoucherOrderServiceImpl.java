@@ -1,10 +1,19 @@
 package com.hmdp.service.impl;
 
 import com.hmdp.entity.VoucherOrder;
+import com.hmdp.entity.SeckillVoucher;
+import com.hmdp.dto.Result;
 import com.hmdp.mapper.VoucherOrderMapper;
+import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
+import com.hmdp.utils.RedisWorker;
+import com.hmdp.utils.UserHolder;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import org.springframework.aop.framework.AopContext;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import javax.annotation.Resource;
+import java.time.LocalDateTime;
 
 /**
  * <p>
@@ -17,4 +26,67 @@ import org.springframework.stereotype.Service;
 @Service
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
 
+    @Resource
+    private ISeckillVoucherService seckillVoucherService;
+
+    @Resource
+    private RedisWorker redisWorker;
+
+    @Override
+    public Result seckillVoucher(Long voucherId) {
+        SeckillVoucher voucher = seckillVoucherService.getById(voucherId);
+        if (voucher == null) {
+            return Result.fail("秒杀优惠券不存在");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (voucher.getBeginTime() == null || voucher.getEndTime() == null) {
+            return Result.fail("秒杀时间配置不完整");
+        }
+        if (now.isBefore(voucher.getBeginTime())) {
+            return Result.fail("秒杀尚未开始");
+        }
+        if (!now.isBefore(voucher.getEndTime())) {
+            return Result.fail("秒杀已经结束");
+        }
+        if (voucher.getStock() == null || voucher.getStock() <= 0) {
+            return Result.fail("库存不足");
+        }
+        if (UserHolder.getUser() == null) {
+            return Result.fail("请先登录");
+        }
+
+        Long userId = UserHolder.getUser().getId();
+        synchronized (userId.toString().intern()) {
+            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
+            return proxy.createVoucherOrder(voucherId);
+        }
+    }
+
+    @Transactional
+    public Result createVoucherOrder(Long voucherId) {
+        Long userID =  UserHolder.getUser().getId();
+        int count = query().eq("user_id", userID).eq("voucher_id", voucherId).count();
+        if (count > 0) {
+            return Result.fail("用户已经购买");
+        }
+
+
+        boolean updated = seckillVoucherService.update()
+                .setSql("stock = stock - 1")
+                .eq("voucher_id", voucherId)
+                .gt("stock", 0)
+                .update();
+        if (!updated) {
+            return Result.fail("库存不足");
+        }
+        long orderId = redisWorker.nextId("order");
+        VoucherOrder order = new VoucherOrder();
+        order.setId(orderId);
+        order.setUserId(UserHolder.getUser().getId());
+        order.setVoucherId(voucherId);
+        if (!save(order)) {
+            throw new IllegalStateException("创建订单失败");
+        }
+        return Result.ok(orderId);
+    }
 }
