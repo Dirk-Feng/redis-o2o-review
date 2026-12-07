@@ -1,6 +1,7 @@
--- 1. 接收 Java 按顺序传入的优惠券 ID 和用户 ID。
+-- 1. ID 始终保持字符串，避免 Java Long 大整数在 Lua 中转换后丢失精度。
 local voucherId = ARGV[1]
 local userId = ARGV[2]
+local orderId = ARGV[3]
 
 -- 2. 按课程中的命名规则拼接库存 Key 和购买资格 Set 的 Key。
 local stockKey = 'seckill:stock:' .. voucherId
@@ -21,6 +22,10 @@ end
 -- Redis 执行整个 Lua 脚本时不会与其他命令交错，避免并发请求破坏判断结果。
 redis.call('DECR', stockKey)
 redis.call('SADD', orderKey, userId)
+
+-- 第四步：直接写入订单消息，与资格判断、库存预扣在同一脚本内执行。
+redis.call('XADD', 'stream.orders', '*',
+        'voucherId', voucherId, 'userId', userId, 'orderId', orderId)
 
 -- 返回 0 表示取得抢购资格；1 表示库存不足，2 表示重复购买。
 return 0

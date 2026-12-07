@@ -57,10 +57,11 @@ class VoucherOrderConsumerLockTest {
     }
 
     @Test
-    void skipsPersistenceIfLockUnavailable() {
+    void rejectsConsumptionIfLockUnavailable() {
         setup();
         when(lock.tryLock()).thenReturn(false);
-        ReflectionTestUtils.invokeMethod(service, "handleVoucherOrder", order);
+        assertThrows(IllegalStateException.class,
+                () -> ReflectionTestUtils.invokeMethod(service, "handleVoucherOrder", order));
         verifyNoInteractions(proxy);
         verify(lock, never()).unlock();
     }

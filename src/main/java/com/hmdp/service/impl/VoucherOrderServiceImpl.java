@@ -15,6 +15,11 @@ import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.connection.stream.Consumer;
+import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.ReadOffset;
+import org.springframework.data.redis.connection.stream.StreamOffset;
+import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -22,32 +27,38 @@ import org.springframework.transaction.annotation.Transactional;
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import javax.annotation.Resource;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Collections;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 @Slf4j
 @Service
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
-    // 内存队列最多保存的待处理秒杀订单数量。
-    private static final int SECKILL_ORDER_QUEUE_CAPACITY = 1024 * 1024;
+    // 保存秒杀订单消息；消费者组由运维提前创建，应用不删除或重建 Stream。
+    private static final String ORDER_STREAM_KEY = "stream.orders";
+    private static final String ORDER_CONSUMER_GROUP = "g1";
+    // 当前版本只有一个实例、一个消费者，恢复时只读取 c1 自己的 Pending List。
+    private static final String ORDER_CONSUMER_NAME = "c1";
+    // 读取新消息最多阻塞两秒；失败重试间隔一秒，避免异常期间 CPU 空转。
+    private static final Duration STREAM_READ_TIMEOUT = Duration.ofSeconds(2);
+    private static final long PENDING_RETRY_INTERVAL_MILLIS = 1000L;
 
-    // Redis 原子执行脚本中的资格判断和库存预扣。
+    // Redis 原子执行资格判断、库存预扣和 Stream 消息写入。
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT = new DefaultRedisScript<>();
     static {
         SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
         SECKILL_SCRIPT.setResultType(Long.class);
     }
-    // 保存已获得资格、等待写入 MySQL 的订单；进程退出时未处理订单会丢失。
-    private final BlockingQueue<VoucherOrder> seckillOrderQueue =
-            new ArrayBlockingQueue<>(SECKILL_ORDER_QUEUE_CAPACITY);
-
     // 使用单线程消费订单，线程名用于区分后台日志和请求日志。
     private final ExecutorService seckillOrderExecutor =
             Executors.newSingleThreadExecutor(r -> new Thread(r, "voucher-order-consumer"));
+
+    // 关闭时停止读取和重试；未 ACK 的消息留在 Redis 中，供下次启动恢复。
+    private volatile boolean consumerRunning;
 
     @Resource
     private ISeckillVoucherService seckillVoucherService;
@@ -61,36 +72,101 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Resource
     private RedissonClient redissonClient;
 
-    // Bean 初始化后启动消费者；队列为空时 take 会等待新订单。
+    // 启动时先恢复历史 Pending 消息，再阻塞读取新消息。
     @PostConstruct
     public void startConsumer() {
-        seckillOrderExecutor.submit(() -> {
-            while (!Thread.currentThread().isInterrupted()) {
+        consumerRunning = true;
+        // 在启动时绑定当前服务实例；后台线程不共享请求线程的用户上下文。
+        Runnable seckillOrderConsumer = this::consumeSeckillOrders;
+        seckillOrderExecutor.submit(seckillOrderConsumer);
+    }
+
+    private void consumeSeckillOrders() {
+        handlePendingList();
+        while (consumerRunning && !Thread.currentThread().isInterrupted()) {
+            try {
+                // 对应 XREADGROUP GROUP g1 c1 COUNT 1 BLOCK 2000 STREAMS stream.orders >。
+                List<MapRecord<String, Object, Object>> orderMessages = stringRedisTemplate.opsForStream().read(
+                        Consumer.from(ORDER_CONSUMER_GROUP, ORDER_CONSUMER_NAME),
+                        StreamReadOptions.empty().count(1).block(STREAM_READ_TIMEOUT),
+                        StreamOffset.create(ORDER_STREAM_KEY, ReadOffset.lastConsumed()));
+                if (orderMessages == null || orderMessages.isEmpty()) {
+                    continue;
+                }
+                processOrderMessage(orderMessages.get(0));
+            } catch (Exception e) {
+                if (!consumerRunning || Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                log.error("Stream 正常消费失败，进入 Pending List 异常恢复", e);
+                handlePendingList();
+            }
+        }
+    }
+
+    private void handlePendingList() {
+        log.info("检查消费者={} 的 Pending List，进入异常恢复", ORDER_CONSUMER_NAME);
+        while (consumerRunning && !Thread.currentThread().isInterrupted()) {
+            try {
+                // 0 表示读取 c1 自己尚未 ACK 的消息；不阻塞，不接管其他消费者的消息。
+                List<MapRecord<String, Object, Object>> pendingMessages = stringRedisTemplate.opsForStream().read(
+                        Consumer.from(ORDER_CONSUMER_GROUP, ORDER_CONSUMER_NAME),
+                        StreamReadOptions.empty().count(1),
+                        StreamOffset.create(ORDER_STREAM_KEY, ReadOffset.from("0")));
+                if (pendingMessages == null || pendingMessages.isEmpty()) {
+                    log.info("Pending List 处理完毕，恢复正常消费");
+                    return;
+                }
+                log.info("重新处理 Pending 消息 streamMessageId={}", pendingMessages.get(0).getId());
+                processOrderMessage(pendingMessages.get(0));
+            } catch (Exception e) {
+                if (!consumerRunning || Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                log.error("Pending 消息处理失败，等待后继续重试", e);
                 try {
-                    VoucherOrder order = seckillOrderQueue.take();
-                    log.info("消费者线程={} 取出订单={} 用户={} 优惠券={}",
-                            Thread.currentThread().getName(), order.getId(), order.getUserId(), order.getVoucherId());
-                    handleVoucherOrder(order);
-                } catch (InterruptedException e) {
+                    Thread.sleep(PENDING_RETRY_INTERVAL_MILLIS);
+                } catch (InterruptedException interruptedException) {
                     Thread.currentThread().interrupt();
-                    break;
-                } catch (Exception e) {
-                    log.error("后台订单处理失败，Redis 资格不会自动补偿", e);
+                    return;
                 }
             }
-        });
+        }
+    }
+
+    private void processOrderMessage(MapRecord<String, Object, Object> orderMessage) {
+        String streamMessageId = orderMessage.getId().getValue();
+        Map<Object, Object> orderFields = orderMessage.getValue();
+        // Stream 字段名是 orderId，实体主键是 id；直接按字符串转 Long，保留大整数精度。
+        VoucherOrder order = new VoucherOrder()
+                .setId(Long.valueOf((String) orderFields.get("orderId")))
+                .setUserId(Long.valueOf((String) orderFields.get("userId")))
+                .setVoucherId(Long.valueOf((String) orderFields.get("voucherId")));
+        log.info("消费者读取 Stream 消息 streamMessageId={} orderId={} 用户={} 优惠券={}",
+                streamMessageId, order.getId(), order.getUserId(), order.getVoucherId());
+
+        // 代理方法正常返回时事务已提交；失败必须向外抛出，保留 Pending 消息。
+        handleVoucherOrder(order);
+        log.info("MySQL 订单事务已提交 streamMessageId={} orderId={}", streamMessageId, order.getId());
+
+        // ACK 使用 Stream 消息 ID，不能使用业务订单 ID。
+        Long acknowledgedCount = stringRedisTemplate.opsForStream().acknowledge(
+                ORDER_STREAM_KEY, ORDER_CONSUMER_GROUP, orderMessage.getId());
+        log.info("XACK streamMessageId={} orderId={} 确认数量={}",
+                streamMessageId, order.getId(), acknowledgedCount);
+        if (acknowledgedCount == null || acknowledgedCount != 1L) {
+            throw new IllegalStateException("XACK 未确认当前消息: " + streamMessageId);
+        }
     }
 
     private void handleVoucherOrder(VoucherOrder order) {
         // 后台线程没有请求线程的用户上下文，必须从订单中获取用户 ID。
         Long userId = order.getUserId();
         RLock userOrderLock = redissonClient.getLock("lock:order:" + userId);
-        // 与课程一致，不等待锁；获取失败时记录订单，当前版本不重试或补偿。
+        // 不等待锁；失败时抛出异常，交给 Pending List 重试，不能误 ACK。
         boolean isLockAcquired = userOrderLock.tryLock();
         if (!isLockAcquired) {
-            log.error("获取用户锁失败，订单未持久化 id={} 用户={} 优惠券={}；Redis 资格未补偿",
-                    order.getId(), userId, order.getVoucherId());
-            return;
+            throw new IllegalStateException("获取用户下单锁失败: " + order.getId());
         }
         try {
             // 不能使用 this 调用事务方法；从容器获取代理后调用，事务结束后再释放锁。
@@ -103,7 +179,18 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Override
     @Transactional
     public void createVoucherOrder(VoucherOrder order) {
-        // 后台线程使用订单携带的用户 ID，不能依赖请求线程的 UserHolder。
+        // 同一笔订单提交后 ACK 失败时，会再次投递，只有业务身份完全匹配才视为已完成。
+        VoucherOrder existingOrder = getById(order.getId());
+        if (existingOrder != null) {
+            if (order.getUserId().equals(existingOrder.getUserId())
+                    && order.getVoucherId().equals(existingOrder.getVoucherId())) {
+                log.info("订单已持久化，跳过重复扣库存 orderId={}", order.getId());
+                return;
+            }
+            throw new IllegalStateException("订单 ID 对应的用户或优惠券不一致: " + order.getId());
+        }
+
+        // 不同订单 ID 的重复购买属于业务冲突，必须保留 Pending，不能直接 ACK。
         int existingOrderCount = query()
                 .eq("user_id", order.getUserId())
                 .eq("voucher_id", order.getVoucherId())
@@ -133,7 +220,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @PreDestroy
     public void stopConsumer() {
-        // 中断等待中的消费者；内存队列不会在关闭时持久化。
+        // 未确认消息留在 Redis，重启后由同名消费者恢复。
+        consumerRunning = false;
         seckillOrderExecutor.shutdownNow();
     }
 
@@ -142,6 +230,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         // 校验用户和秒杀活动时间。
         if (UserHolder.getUser() == null) {
             return Result.fail("请先登录");
+        }
+        if (voucherId == null) {
+            return Result.fail("优惠券 ID 不能为空");
         }
         Long userId = UserHolder.getUser().getId();
         log.info("请求线程={} 用户={} 优惠券={}", Thread.currentThread().getName(), userId, voucherId);
@@ -160,13 +251,18 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return Result.fail("秒杀已经结束");
         }
 
-        // 与课程一致：不传 KEYS，依次传入优惠券 ID 和用户 ID，由 Lua 拼接 Key。
+        // 提前生成业务订单 ID，以字符串传入 Lua，避免 Lua 浮点数损失 Long 精度。
+        long orderId = redisWorker.nextId("order");
+        log.info("请求线程={} 执行 Lua orderId={} 用户={} 优惠券={}",
+                Thread.currentThread().getName(), orderId, userId, voucherId);
+        // 与课程一致：不传 KEYS，由 Lua 拼接 Key，并在取得资格时直接写入 Stream。
         Long seckillResult = stringRedisTemplate.execute(
                 SECKILL_SCRIPT,
                 Collections.emptyList(),
                 voucherId.toString(),
-                userId.toString());
-        log.info("Lua结果={} 用户={} 优惠券={}", seckillResult, userId, voucherId);
+                userId.toString(),
+                Long.toString(orderId));
+        log.info("Lua 秒杀结果={} orderId={} 用户={} 优惠券={}", seckillResult, orderId, userId, voucherId);
         if (seckillResult == null) {
             throw new IllegalStateException("Lua 返回空结果");
         }
@@ -179,22 +275,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if (seckillResult != 0) {
             throw new IllegalStateException("未知 Lua 结果: " + seckillResult);
         }
-        log.info("Redis 预扣库存成功 用户={} 优惠券={}", userId, voucherId);
-        // 将请求线程中的订单数据封装后交给消费者，不传递请求线程的用户上下文。
-        long orderId = redisWorker.nextId("order");
-        log.info("订单ID生成={}", orderId);
-        VoucherOrder order = new VoucherOrder()
-                .setId(orderId)
-                .setUserId(userId)
-                .setVoucherId(voucherId);
-        // 队列满时明确记录并返回失败；当前方案不自动补偿 Redis 资格。
-        if (!seckillOrderQueue.offer(order)) {
-            log.error("队列已满，订单未入队 id={} 用户={} 优惠券={}；Redis 资格未补偿", orderId, userId, voucherId);
-            return Result.fail("系统繁忙，订单未入队，请联系管理员处理抢购资格");
-        }
-        log.info("订单进入阻塞队列 id={}", orderId);
-        // 订单 ID 表示成功入队，不表示 MySQL 已完成持久化。
-        log.info("请求线程={} 准备返回订单ID={}", Thread.currentThread().getName(), orderId);
+        // 成功表示资格已获得且消息已写入 Stream，不代表 MySQL 已完成持久化。
+        log.info("抢购成功，订单消息已写入 Stream，返回 orderId={}", orderId);
         return Result.ok(orderId);
     }
 }
