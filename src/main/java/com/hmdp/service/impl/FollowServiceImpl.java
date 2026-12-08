@@ -3,10 +3,13 @@ package com.hmdp.service.impl;
 import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.dto.BlogFeedEntry;
 import com.hmdp.dto.Result;
 import com.hmdp.dto.UserDTO;
+import com.hmdp.entity.Blog;
 import com.hmdp.entity.Follow;
 import com.hmdp.entity.User;
+import com.hmdp.mapper.BlogMapper;
 import com.hmdp.mapper.FollowMapper;
 import com.hmdp.service.IFollowService;
 import com.hmdp.service.IUserService;
@@ -20,6 +23,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static com.hmdp.utils.RedisConstants.FEED_KEY;
 import static com.hmdp.utils.RedisConstants.FOLLOW_KEY;
 
 /**
@@ -37,13 +41,18 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
     @Resource
     private IUserService userService;
 
-    // 维护用户主动关注的目标集合，并通过集合交集查询共同关注
+    // 只查询 Feed 所需的笔记信息，避免与依赖关注服务的 BlogService 形成循环依赖
+    @Resource
+    private BlogMapper blogMapper;
+
+    // 维护主动关注集合，并同步回填或清理当前用户的 Feed 收件箱
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
+    // 单条关注关系写入完成后再同步 Redis；MySQL 与 Redis 不属于同一事务
     @Override
     public Result follow(Long targetUserId, Boolean isFollow) {
-        // 校验登录状态和请求指定的目标状态
+        // 1. 校验登录状态和请求指定的目标状态
         UserDTO currentUser = UserHolder.getUser();
         if (currentUser == null || currentUser.getId() == null) {
             return Result.fail("请先登录");
@@ -57,38 +66,53 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
         Long currentUserId = currentUser.getId();
         String currentUserFollowKey = FOLLOW_KEY + currentUserId;
         String targetUserMember = targetUserId.toString();
+        String feedKey = FEED_KEY + currentUserId;
 
-        // 按两个用户 ID 删除指定方向的关系，记录不存在时已达到取关状态
         if (!isFollow) {
-            boolean followRemoved = remove(Wrappers.<Follow>query()
+            // 2. 删除指定方向的关注关系，关系已不存在时也继续清理残留 Feed
+            remove(Wrappers.<Follow>query()
                     .eq("user_id", currentUserId)
                     .eq("follow_user_id", targetUserId));
-            if (followRemoved) {
-                stringRedisTemplate.opsForSet().remove(currentUserFollowKey, targetUserMember);
+            stringRedisTemplate.opsForSet().remove(currentUserFollowKey, targetUserMember);
+
+            // 3. 仅移除该作者的笔记，不影响当前用户关注的其他作者
+            List<Blog> authorBlogs = blogMapper.selectList(Wrappers.<Blog>query()
+                    .select("id")
+                    .eq("user_id", targetUserId));
+            for (Blog authorBlog : authorBlogs) {
+                String blogId = authorBlog.getId().toString();
+                stringRedisTemplate.opsForZSet().remove(feedKey, blogId);
             }
             return Result.ok();
         }
 
-        // 确认目标用户可被关注，已有关系直接返回成功
+        // 2. 确认目标用户可被关注
         if (currentUserId.equals(targetUserId)) {
             return Result.fail("不能关注自己");
         }
         if (userService.getById(targetUserId) == null) {
             return Result.fail("目标用户不存在");
         }
-        if (hasFollowRelation(currentUserId, targetUserId)) {
-            return Result.ok();
-        }
 
-        // 当前接口的单条数据库写入提交后，再同步 Redis 关注集合
-        Follow followRelation = new Follow()
-                .setUserId(currentUserId)
-                .setFollowUserId(targetUserId);
-        boolean followSaved = save(followRelation);
-        if (!followSaved) {
-            return Result.fail("关注失败");
+        // 3. 只有尚未关注时才新增关系，重复关注也继续补齐收件箱
+        if (!hasFollowRelation(currentUserId, targetUserId)) {
+            Follow followRelation = new Follow()
+                    .setUserId(currentUserId)
+                    .setFollowUserId(targetUserId);
+            boolean followSaved = save(followRelation);
+            if (!followSaved) {
+                return Result.fail("关注失败");
+            }
         }
         stringRedisTemplate.opsForSet().add(currentUserFollowKey, targetUserMember);
+
+        // 4. 全量回填历史笔记；ZADD 按笔记 ID 去重，并保持原始创建时间的排序
+        List<BlogFeedEntry> historicalBlogs = blogMapper.selectFeedEntriesByAuthorId(targetUserId);
+        for (BlogFeedEntry historicalBlog : historicalBlogs) {
+            String blogId = historicalBlog.getBlogId().toString();
+            long createTimeMillis = historicalBlog.getCreateTimeMillis();
+            stringRedisTemplate.opsForZSet().add(feedKey, blogId, createTimeMillis);
+        }
         return Result.ok();
     }
 

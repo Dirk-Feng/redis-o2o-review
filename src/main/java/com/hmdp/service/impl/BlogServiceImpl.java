@@ -3,25 +3,32 @@ package com.hmdp.service.impl;
 import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.dto.BlogFeedEntry;
 import com.hmdp.dto.Result;
+import com.hmdp.dto.ScrollResult;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
+import com.hmdp.entity.Follow;
 import com.hmdp.entity.User;
 import com.hmdp.mapper.BlogMapper;
 import com.hmdp.service.IBlogService;
+import com.hmdp.service.IFollowService;
 import com.hmdp.service.IUserService;
 import com.hmdp.utils.SystemConstants;
 import com.hmdp.utils.UserHolder;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.Resource;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 import static com.hmdp.utils.RedisConstants.BLOG_LIKED_KEY;
+import static com.hmdp.utils.RedisConstants.FEED_KEY;
 
 /**
  * <p>
@@ -37,13 +44,125 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     // 详情页最多展示最早点赞的五位用户
     private static final int BLOG_LIKE_USER_LIMIT = 5;
 
+    // 沿用课程的关注页大小，便于观察时间戳游标的滚动过程
+    private static final int FEED_PAGE_SIZE = 2;
+
+    // 从关注关系中查询作者的粉丝，用于发布时的同步写扩散
+    @Resource
+    private IFollowService followService;
+
     // 用于查询笔记发布者的展示信息
     @Resource
     private IUserService userService;
 
-    // 通过 Redis ZSet 记录每篇笔记的点赞用户 ID，以点赞时间戳作为分数
+    // 使用 Redis ZSet 保存点赞关系及粉丝 Feed 收件箱
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+
+    // 先完成单条 MySQL 写入，再同步推送；MySQL 与 Redis 不属于同一事务
+    @Override
+    public Result saveBlog(Blog blog) {
+        // 1. 获取当前登录用户，以登录身份确定作者
+        UserDTO currentUser = UserHolder.getUser();
+        if (currentUser == null || currentUser.getId() == null) {
+            return Result.fail("请先登录");
+        }
+        Long authorId = currentUser.getId();
+        blog.setUserId(authorId);
+
+        // 2. 保存笔记，写入成功后使用 MySQL 回填的笔记 ID
+        boolean blogSaved = save(blog);
+        if (!blogSaved) {
+            return Result.fail("发布探店笔记失败");
+        }
+        Long blogId = blog.getId();
+
+        // MySQL 默认生成的 create_time 不会自动回填到 Blog，重新读取实际落库的时间。
+        // 直接使用数据库计算的 Unix 毫秒值，不把无时区的 LocalDateTime 当成本地时间转换。
+        BlogFeedEntry savedBlog = baseMapper.selectFeedEntryById(blogId);
+        long createTimeMillis = savedBlog.getCreateTimeMillis();
+
+        // 3. follow_user_id 是被关注的作者，user_id 才是接收推送的粉丝
+        List<Follow> followerList = followService.query()
+                .eq("follow_user_id", authorId)
+                .list();
+
+        // 4. 将笔记 ID 写入每个粉丝的收件箱，分数始终使用原始创建时间
+        for (Follow follower : followerList) {
+            Long followerId = follower.getUserId();
+            String feedKey = FEED_KEY + followerId;
+            stringRedisTemplate.opsForZSet().add(feedKey, blogId.toString(), createTimeMillis);
+        }
+
+        return Result.ok(blogId);
+    }
+
+    // 以笔记创建时间倒序读取收件箱，用同分偏移量避免时间戳重复时漏读
+    @Override
+    public Result queryBlogOfFollow(Long lastId, Integer offset) {
+        // 1. 校验登录状态和分页边界
+        UserDTO currentUser = UserHolder.getUser();
+        if (currentUser == null || currentUser.getId() == null) {
+            return Result.fail("请先登录");
+        }
+        if (lastId == null || lastId < 0 || offset == null || offset < 0) {
+            return Result.fail("滚动分页参数无效");
+        }
+
+        // 2. 从当前用户的收件箱滚动查询，Java API 的分数顺序为 min、max
+        String feedKey = FEED_KEY + currentUser.getId();
+        Set<ZSetOperations.TypedTuple<String>> feedEntries = stringRedisTemplate.opsForZSet()
+                .reverseRangeByScoreWithScores(feedKey, 0, lastId, offset, FEED_PAGE_SIZE);
+
+        // 3. 前端在 data 不存在时结束本次加载，兼容空收件箱与翻页结束
+        if (feedEntries == null || feedEntries.isEmpty()) {
+            return Result.ok();
+        }
+
+        // 4. 提取笔记 ID，并统计本页最小时间戳对应的消息数
+        List<Long> blogIds = new ArrayList<>(feedEntries.size());
+        long minTime = 0;
+        int nextOffset = 0;
+        for (ZSetOperations.TypedTuple<String> feedEntry : feedEntries) {
+            blogIds.add(Long.valueOf(feedEntry.getValue()));
+            long createTimeMillis = feedEntry.getScore().longValue();
+            if (createTimeMillis == minTime) {
+                nextOffset++;
+            } else {
+                minTime = createTimeMillis;
+                nextOffset = 1;
+            }
+        }
+
+        // 仍停留在上次的同一时间戳时，需要加上前几页已读的同分消息数；
+        // 一旦进入更早的时间戳，nextOffset 只保留本页在该时间戳已读的数量
+        if (minTime == lastId) {
+            nextOffset += offset;
+        }
+
+        // 5. 批量查询笔记，ID 先转为 Long，再用 FIELD 保留 Redis 返回顺序
+        String blogIdOrder = blogIds.stream()
+                .map(String::valueOf)
+                .collect(Collectors.joining(","));
+        List<Blog> blogs = query()
+                .in("id", blogIds)
+                .last("ORDER BY FIELD(id, " + blogIdOrder + ")")
+                .list();
+
+        // 6. 复用现有逻辑补充作者展示信息和当前用户的点赞状态
+        for (Blog blog : blogs) {
+            User blogAuthor = userService.getById(blog.getUserId());
+            fillBlogAuthorInfo(blog, blogAuthor);
+            fillBlogLikeStatus(blog);
+        }
+
+        // 7. 返回本页数据及下一页使用的游标
+        ScrollResult scrollResult = new ScrollResult();
+        scrollResult.setList(blogs);
+        scrollResult.setMinTime(minTime);
+        scrollResult.setOffset(nextOffset);
+        return Result.ok(scrollResult);
+    }
 
     @Override
     public Result queryBlogById(Long blogId) {

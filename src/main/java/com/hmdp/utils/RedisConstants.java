@@ -20,6 +20,7 @@ public class RedisConstants {
     public static final String BLOG_LIKED_KEY = "blog:liked:";
     // follows:{userId} 是该用户主动关注的目标用户 ID 集合
     public static final String FOLLOW_KEY = "follows:";
+    // feed:{followerId} 是粉丝的 ZSet 收件箱，成员为笔记 ID，分数为原始创建时间的毫秒值
     public static final String FEED_KEY = "feed:";
     public static final String SHOP_GEO_KEY = "shop:geo:";
     public static final String USER_SIGN_KEY = "sign:";
