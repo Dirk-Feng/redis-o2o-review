@@ -9,6 +9,7 @@ import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.utils.RedisWorker;
 import com.hmdp.utils.UserHolder;
+import io.lettuce.core.RedisCommandExecutionException;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -20,6 +21,7 @@ import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamReadOptions;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -38,7 +40,7 @@ import java.util.concurrent.Executors;
 @Slf4j
 @Service
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
-    // 保存秒杀订单消息；消费者组由运维提前创建，应用不删除或重建 Stream。
+    // 保存秒杀订单消息；应用启动时确保消费组存在，退出时保留 Stream 和消费组。
     private static final String ORDER_STREAM_KEY = "stream.orders";
     private static final String ORDER_CONSUMER_GROUP = "g1";
     // 当前版本只有一个实例、一个消费者，恢复时只读取 c1 自己的 Pending List。
@@ -75,10 +77,35 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     // 启动时先恢复历史 Pending 消息，再阻塞读取新消息。
     @PostConstruct
     public void startConsumer() {
+        initializeOrderConsumerGroup();
         consumerRunning = true;
         // 在启动时绑定当前服务实例；后台线程不共享请求线程的用户上下文。
         Runnable seckillOrderConsumer = this::consumeSeckillOrders;
         seckillOrderExecutor.submit(seckillOrderConsumer);
+    }
+
+    private void initializeOrderConsumerGroup() {
+        try {
+            // MKSTREAM 在 Stream 不存在时创建空 Stream；新组从 0 开始，避免跳过已有订单。
+            stringRedisTemplate.execute((RedisCallback<String>) connection ->
+                    connection.streamCommands().xGroupCreate(
+                            stringRedisTemplate.getStringSerializer().serialize(ORDER_STREAM_KEY),
+                            ORDER_CONSUMER_GROUP,
+                            ReadOffset.from("0"),
+                            true));
+            log.info("已创建秒杀订单消费组 stream={} group={}", ORDER_STREAM_KEY, ORDER_CONSUMER_GROUP);
+        } catch (RuntimeException startupFailure) {
+            // 创建命令由 Redis 原子执行；仅 BUSYGROUP 表示已有组，可以保留进度继续消费。
+            for (Throwable cause = startupFailure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof RedisCommandExecutionException
+                        && cause.getMessage() != null && cause.getMessage().startsWith("BUSYGROUP ")) {
+                    log.info("沿用秒杀订单消费组 stream={} group={}", ORDER_STREAM_KEY, ORDER_CONSUMER_GROUP);
+                    return;
+                }
+            }
+            throw new IllegalStateException("初始化秒杀消费组失败: " + ORDER_STREAM_KEY + "/" + ORDER_CONSUMER_GROUP,
+                    startupFailure);
+        }
     }
 
     private void consumeSeckillOrders() {
@@ -220,7 +247,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @PreDestroy
     public void stopConsumer() {
-        // 未确认消息留在 Redis，重启后由同名消费者恢复。
+        // 只停止本地线程；消费组保留读取进度，未确认消息由同名消费者在重启后恢复。
         consumerRunning = false;
         seckillOrderExecutor.shutdownNow();
     }
