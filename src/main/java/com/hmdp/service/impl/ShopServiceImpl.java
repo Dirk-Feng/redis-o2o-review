@@ -98,7 +98,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
             List<?> geoResult = (List<?>) geoResults.get(index);
             Long shopId = Long.valueOf(StringRedisSerializer.UTF_8.deserialize((byte[]) geoResult.get(0)));
             Double distance = Double.valueOf(StringRedisSerializer.UTF_8.deserialize((byte[]) geoResult.get(1)));
-            shopIds.add(shopId);
+            shopIds.add(shopId); // 有序
             shopDistances.put(shopId, distance);
         }
 
