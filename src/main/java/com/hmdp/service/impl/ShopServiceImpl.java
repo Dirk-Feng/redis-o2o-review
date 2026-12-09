@@ -4,6 +4,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSON;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.RedisData;
 import com.hmdp.entity.Shop;
@@ -11,18 +12,32 @@ import com.hmdp.mapper.ShopMapper;
 import com.hmdp.service.IShopService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.CacheClient;
+import io.lettuce.core.codec.ByteArrayCodec;
+import io.lettuce.core.output.NestedMultiOutput;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.connection.DecoratedRedisConnection;
+import org.springframework.data.redis.connection.lettuce.LettuceConnection;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.serializer.StringRedisSerializer;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static com.hmdp.utils.RedisConstants.*;
+import static com.hmdp.utils.SystemConstants.DEFAULT_PAGE_SIZE;
 
 /**
  * <p>
@@ -36,11 +51,94 @@ import static com.hmdp.utils.RedisConstants.*;
 @Service
 public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IShopService {
 
+    // 附近商户搜索半径，单位为米
+    private static final int NEARBY_SHOP_RADIUS_METERS = 5000;
+
+    // Redis GEO 支持的纬度绝对值上限
+    private static final double GEO_LATITUDE_LIMIT = 85.05112878;
+
+
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
     @Resource
     private CacheClient cacheClient;
+
+    @Override
+    public Result queryShopByType(Integer typeId, Integer current, Double x, Double y) {
+        // 缺少任一坐标时，仍按商户类型执行原有 MySQL 分页
+        if (x == null || y == null) {
+            Page<Shop> shopPage = query()
+                    .eq("type_id", typeId)
+                    .page(new Page<>(current, DEFAULT_PAGE_SIZE));
+            return Result.ok(shopPage.getRecords());
+        }
+
+        // 校验附近搜索的页码和坐标，避免执行非法 GEO 命令
+        if (current == null || current < 1) {
+            return Result.fail("页码必须大于 0");
+        }
+        if (!(Math.abs(x) <= 180 && Math.abs(y) <= GEO_LATITUDE_LIMIT)) {
+            return Result.fail("经纬度超出 Redis GEO 支持范围");
+        }
+
+        // Redis 按距离返回从首页到当前页的记录，因此 COUNT 使用当前页末尾位置
+        long from = (current - 1L) * DEFAULT_PAGE_SIZE;
+        long end = (long) current * DEFAULT_PAGE_SIZE;
+        String shopGeoKey = SHOP_GEO_KEY + typeId;
+        List<?> geoResults = searchNearbyShops(shopGeoKey, x, y, end);
+        if (geoResults == null || geoResults.size() <= from) {
+            return Result.ok(Collections.emptyList());
+        }
+
+        // 跳过前面的页，每条 GEO 结果包含商户 ID 与距离（米）
+        List<Long> shopIds = new ArrayList<>();
+        Map<Long, Double> shopDistances = new HashMap<>();
+        for (int index = (int) from; index < geoResults.size(); index++) {
+            List<?> geoResult = (List<?>) geoResults.get(index);
+            Long shopId = Long.valueOf(StringRedisSerializer.UTF_8.deserialize((byte[]) geoResult.get(0)));
+            Double distance = Double.valueOf(StringRedisSerializer.UTF_8.deserialize((byte[]) geoResult.get(1)));
+            shopIds.add(shopId);
+            shopDistances.put(shopId, distance);
+        }
+
+        // 批量查询详情后，按 Redis 返回的 ID 顺序组装列表并填充距离
+        List<Shop> shops = query()
+                .in("id", shopIds)
+                .eq("type_id", typeId)
+                .list();
+        Map<Long, Shop> shopsById = shops.stream()
+                .collect(Collectors.toMap(Shop::getId, Function.identity()));
+        List<Shop> nearbyShops = new ArrayList<>();
+        for (Long shopId : shopIds) {
+            Shop nearbyShop = shopsById.get(shopId);
+            if (nearbyShop != null) {
+                nearbyShop.setDistance(shopDistances.get(shopId));
+                nearbyShops.add(nearbyShop);
+            }
+        }
+        return Result.ok(nearbyShops);
+    }
+
+    // 当前 Spring Data Redis 版本没有封装 GEOSEARCH，使用 Lettuce 解码二维响应
+    private List<?> searchNearbyShops(String shopGeoKey, double x, double y, long end) {
+        String[] arguments = {
+                shopGeoKey, "FROMLONLAT", Double.toString(x), Double.toString(y),
+                "BYRADIUS", Integer.toString(NEARBY_SHOP_RADIUS_METERS), "m",
+                "ASC", "COUNT", Long.toString(end), "WITHDIST"
+        };
+        byte[][] redisArguments = Arrays.stream(arguments)
+                .map(StringRedisSerializer.UTF_8::serialize)
+                .toArray(byte[][]::new);
+
+        return stringRedisTemplate.execute(connection -> {
+            // StringRedisTemplate 会包装底层连接，发送原始命令前取出 Lettuce 连接
+            DecoratedRedisConnection stringConnection = (DecoratedRedisConnection) connection;
+            LettuceConnection lettuceConnection = (LettuceConnection) stringConnection.getDelegate();
+            return (List<?>) lettuceConnection.execute(
+                    "GEOSEARCH", new NestedMultiOutput<>(ByteArrayCodec.INSTANCE), redisArguments);
+        }, true);
+    }
 
     @Override
     public Result queryById(Long id) {
