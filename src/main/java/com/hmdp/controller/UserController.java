@@ -62,6 +62,16 @@ public class UserController {
         return Result.fail("功能未完成");
     }
 
+    @PostMapping("/sign")
+    public Result sign() {
+        return userService.sign();
+    }
+
+    @GetMapping("/sign/count")
+    public Result signCount() {
+        return userService.signCount();
+    }
+
     @GetMapping("/me")
     public Result me(){
         UserDTO user = UserHolder.getUser();
